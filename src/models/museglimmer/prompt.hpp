@@ -60,8 +60,15 @@ public:
     /// `taps`: the drafter's taps of the chunk are taken (false: a chunk draft_commit will not follow).
     /// `kv_only`: as forward() takes it.
     /// `adapter`: the adapter its rows run with (an index into the model's bank, -1: none).
+    /// `taps`: the drafter's taps of the chunk are taken (false: a chunk draft_commit will not follow).
+    /// `kv_only`: as forward() takes it.
+    /// `pics`: rows of the chunk that are a picture's, in place of their tokens' embeddings (as picture() takes them).
+    struct PictureRows {
+        int at, n;
+        const float* rows;
+    };
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
-               int l1 = -1, bool taps = true, bool kv_only = false, int adapter = -1);
+               int l1 = -1, int adapter = -1, bool taps = true, bool kv_only = false, std::span<const PictureRows> pics = {});
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
     /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of kChunk, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
@@ -98,7 +105,7 @@ public:
     /// stop: no head runs on it, and the rows after it read its keys and values alone). That layer, when it is among
     /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
-                 bool paced, bool taps = true, bool kv_only = false, int adapter = -1);
+                 bool paced, int adapter = -1, bool taps = true, bool kv_only = false);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))

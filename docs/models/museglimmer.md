@@ -189,13 +189,14 @@ To restore ordinary lookup, click **series-draft = on → off** in **Config**, s
 
 For long text edits, `prompt-checkpoints` defaults to `on` in multi-slot tensor mode with NVFP4 KV and prompt caching. It keeps up to four checkpoints on 2,048-token boundaries, including one near the end. When another active slot holds a matching checkpoint, the new slot can copy the prefix on both GPUs and resume from its own copy. Fresh reads can take longer and parked conversations use more RAM. To keep only the usual checkpoints, switch **prompt-checkpoints** off in **Config**, save and restart. Check `prompt_checkpoints` in `/v1/status`.
 
-A single-slot NVFP4 layer split can also check up to 32 rows of repeated text or 64 rows of a series when both cards have room. A single-card STQ pack can check up to 32 rows of either. These wider windows use greedy decoding.
+A single-slot NVFP4 layer split can also check up to 32 rows of repeated text or 64 rows of a series when both cards have room at the same layer cut. On a split, a partial series leaves the choice between a repeated passage and the neural drafts to the usual policy; where they differ, the drafts keep a window while their last one was accepted to its end. A single-card STQ pack can check up to 32 rows of either. These wider windows use greedy decoding.
 
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
+gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures

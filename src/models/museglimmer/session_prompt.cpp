@@ -14,8 +14,10 @@ namespace basalt::models::museglimmer {
 // no scratch, stream or graph with the windows. A prompt-path piece that ends a drafter ring's cells or more before
 // the read's stop (the call's last token, and the rows the request says follow it) passes the drafter by: no block
 // reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it. One
-// that ends before that stop gives no logits and no state but its keys and values, the rows after it being read before
-// anything is saved or decoded: the model's last layer ends at them (PromptPath::forward's kv_only).
+// that ends before that stop gives no logits and leaves only its keys and values (and its taps, where they are taken),
+// also when a stop ends the read there: the rows after it, a decode window and a saved state read nothing else of it. So
+// the model's last layer ends at them (PromptPath::forward's kv_only).
+// Pieces with pictures always run the prompt path, even inside the first window.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -30,17 +32,25 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
-    const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
     const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
     bool staged = false;
+    const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
     const int grid = m_.tensor() ? kTensorChunk : prompt_grid(m_.flags().prompt_cache_every);
+    if (r.n_images > 0) m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
+    std::vector<PromptPath::PictureRows> pics;    // the piece's
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / grid + 1) * grid - at);
+        pics.clear();
+        for (int i = 0; i < r.n_images; ++i) {
+            const model::PrefillImageSpan& s = r.images[i];
+            const int64_t a = std::max(s.pos, at), b = std::min(s.pos + s.n_rows, at + n);
+            if (a < b) pics.push_back({(int) (a - at), (int) (b - a), s.rows + (size_t) (a - s.pos) * g_.n_embd});
+        }
         if ((at + n - 1) % grid >= kRows && m_.tensor()) {   // every prompt-path piece from here
             try {
                 t0 += tensor_read(r, t0);
@@ -56,16 +66,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (r.yield && r.yield->tokens > 0) break;
             continue;
         }
-        if ((at + n - 1) % grid >= kRows) {   // the prompt path
-            const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
-            const bool kv_only = at + n < end;
+        if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
             const int next = pipeline && !stop && left > kRows ? std::min(grid, left) : 0;
+            const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
+            const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
+            const bool kv_only = at + n < end;
             try {
                 if (m_.cut().split())
-                    split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next,
-                                 next > 0 && ds_ && draft_reaches(*ds_, at + n, next, end), at + n + next < end);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only, adapter_);
+                    split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted, at + n + next < end);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
                 else if (ds_) note_skip(*ds_, at, n);
@@ -79,6 +89,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+            for (const PromptPath::PictureRows& p : pics) std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
             if (!sh_->side) return {model::Status::Error, "museglimmer: a chunk beside the windows of a start without them"};
@@ -154,6 +165,22 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     std::string err;
     grid = {};
     if (!m_.encoder().encode(data, bytes, rows, n_rows, grid.w, grid.h, err)) return {model::Status::Error, "museglimmer: " + err};
+    return {};
+}
+
+model::Result Session::encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                     const std::function<bool(size_t, model::ImageEncoding&&)>& done) {
+    if (model::Result r = lend_encoder(); !r.ok()) return r;
+    std::string err;
+    const auto put = [&](size_t i, std::vector<float>&& rows, int n, int w, int h) {
+        model::ImageEncoding image;
+        image.rows = std::move(rows);
+        image.n_rows = n;
+        image.grid.w = w;
+        image.grid.h = h;
+        return done(i, std::move(image));
+    };
+    if (!m_.encoder().encode_images(files, put, err)) return {model::Status::Error, "museglimmer: " + err};
     return {};
 }
 
