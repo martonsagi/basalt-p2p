@@ -547,6 +547,30 @@ constexpr uint32_t kBusShareFastObs = 24;   // first N paired CPU+bus observatio
 constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
 constexpr int kBusRegimes = 2;
 
+/// Equal links carry a pair of experts in the time one link carries one. Round the
+/// continuous share down to whole pairs, allowing one CPU job of slack at the boundary.
+/// A miss ineligible for transfer still contributes CPU work. Never exceed the
+/// available sources or twice the peer scratch capacity.
+inline int paired_fetch_count(int eligible, int local, int slots, float share, bool probe) {
+    if (eligible <= 0 || slots <= 0) return 0;
+    const int n = eligible + local;
+    int pairs = (int) ((n + 1) * std::clamp(share, kBusShareMin, kBusShareMax) * 0.5f);
+    if (!pairs && probe && n >= 3) pairs = 1;
+    return std::min(eligible, 2 * std::min(slots, pairs));
+}
+
+/// Published alongside the fetch events. An odd assignment costs as much as its
+/// deeper link. At equilibrium each link copy overlaps 2/share - 2 CPU jobs.
+/// Learn only from outcomes that disagree with this estimate. Otherwise rounding
+/// down to pairs biases the ordinary busy/idle controller toward larger shares.
+struct FetchBalance {
+    int depth = 0;
+    int cpu = 0;
+    bool learn(float share, bool busy) const {
+        return !depth || (((cpu + 2 * depth) * share < 2 * depth) != busy);
+    }
+};
+
 /// The regime a window of `n_tokens` decodes in: 0 the short windows, 1 the longer ones; their bus fetches and CPU
 /// experts overlap differently, so each keeps its own share.
 inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }

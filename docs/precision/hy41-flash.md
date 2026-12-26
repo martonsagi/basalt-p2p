@@ -69,6 +69,27 @@ The FP16 rows are within 0.22 percentage points of the Q6_K and NVFP4 rows above
 The NVFP4 pack's routed experts differ from the BF16 weights by a relative L2 error of 8.1% (layer 29, experts 0, 255
 and 511); that figure does not rank packs by output.
 
+## Peer transfers during short verification windows
+
+With DFly and uniform NVFP4 experts on equal peer links, the scheduler groups transfers in pairs
+and prioritizes experts used by more rows. Some experts can move between CPU and GPU execution.
+The resulting rounding differences can change the next token even with a fixed seed.
+
+The comparison against `84378d640` used the Hy4.1 BF16 reference above, all 100 WikiText chunks
+and one forced token per step (25,500 predictions). Both builds started with the same expert
+placement and allowed promotions. Changes below are paired across chunks. The error bars give
+one standard error from 10,000 bootstrap samples of whole chunks (seed 8788).
+
+| Metric | Previous | Paired transfers | Change |
+| --- | ---: | ---: | ---: |
+| Mean KLD | 0.24723 | 0.25236 | +0.00513 ± 0.00408 |
+| Top-1 agreement | 85.6275% | 85.6510% | +0.0235 ± 0.1701 percentage points |
+| PPL relative to BF16 | 1.03113 | 1.02207 | −0.00906 ± 0.00666 |
+
+The increase in mean KLD exceeds one paired standard error. This development fork enables the
+scheduler despite that tradeoff. The check covers the target model on WikiText. It does not
+establish quality parity on chat or measure draft acceptance.
+
 ## Placement check
 
 This is a shorter WikiText-2 check of one card versus peer mode

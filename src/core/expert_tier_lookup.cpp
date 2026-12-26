@@ -464,6 +464,7 @@ void ExpertTier::finish_cpu() {
         const int reg = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
         const float cur = bus_share_[reg].load(std::memory_order_relaxed);
         const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
+        if (!fetch_balance_.learn(cur, bus_busy)) return;
         bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
     }
 }
@@ -786,7 +787,11 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl
 
 int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
 
-int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
+int ExpertTier::fetch_peer_window(int layer, Lookup& lk, const int* start) {
+    return fetch_impl(layer, lk, nullptr, nullptr, start);
+}
+
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const int* peer_start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     if (s_.diag_tier_frozen) return 0;
@@ -827,6 +832,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
+    const bool paired = peer_start && pc && link0 > 0 && link0 == link1 && (size_t) layer < rates_.size() && !spilling && !use_scratch;
+    if (paired) {
+        start = peer_start;
+        const float share = bus_share_[regime].load(std::memory_order_relaxed);
+        left = policy::paired_fetch_count(np, nf, pc->scratch_free(), share, false);
+        if (!left && np && np + nf >= 3 && !(bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u))
+            left = policy::paired_fetch_count(np, nf, pc->scratch_free(), share, true);
+    }
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
@@ -933,6 +946,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
     if ((!spilling || nf == 0) && (started > 0 || far_started > 0)) {
+        fetch_balance_ = {paired ? std::max(started, far_started) : 0, np + nf - started - far_started};
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share

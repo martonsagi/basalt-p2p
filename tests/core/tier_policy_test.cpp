@@ -90,6 +90,22 @@ int main() {
     CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
 
     // one fetch observation nudges one step toward the idle side and the share never leaves the band
+    // Two equal PCIe links. A low share should keep small batches on CPU
+    // except for occasional probes. Only the eligible experts can cross.
+    CHECK(paired_fetch_count(3, 0, 8, 0.2f, false) == 0);
+    CHECK(paired_fetch_count(3, 0, 8, 0.2f, true) == 2);
+    CHECK(paired_fetch_count(1, 1, 8, 0.2f, true) == 0);
+    CHECK(paired_fetch_count(2, 7, 8, 0.2f, false) == 2);
+    CHECK(paired_fetch_count(15, 1, 8, 0.2f, false) == 2);
+    CHECK(paired_fetch_count(19, 0, 8, 0.2f, false) == 4);
+    CHECK(paired_fetch_count(3, 16, 8, 0.2f, false) == 3);
+    CHECK(paired_fetch_count(19, 0, 1, 0.2f, false) == 2);
+    CHECK(paired_fetch_count(19, 0, 0, 0.2f, true) == 0);
+    CHECK(paired_fetch_count(0, 19, 8, 0.2f, true) == 0);
+    const FetchBalance early{1, 6}, late{1, 10}, ordinary{};
+    CHECK(early.learn(0.2f, false) && !early.learn(0.2f, true));
+    CHECK(!late.learn(0.2f, false) && late.learn(0.2f, true));
+    CHECK(ordinary.learn(0.2f, false) && ordinary.learn(0.2f, true));
     CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
     CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);
     CHECK(update_bus_share(kBusShareMin, true) == kBusShareMin);
